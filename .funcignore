@@ -1,0 +1,12 @@
+.git*
+.env
+.env.example
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+deploy.ps1
+README.md
+
+build_zip.py
+*.zip

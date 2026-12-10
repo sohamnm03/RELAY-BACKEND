@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+.python_packages/
+local.settings.json
+*.zip
+*.log
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
