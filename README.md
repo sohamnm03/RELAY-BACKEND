@@ -38,16 +38,30 @@ Project body:
 
 ```json
 { "projectName": "ALM demo", "applicationUrl": "https://alm-demo.example.com",
-  "sapSystem": "https://sap-host.example.com:44300", "isActive": true, "projectType": "SAP+WEB" }
+  "sapSystem": "https://sap-host.example.com:44300", "isActive": true, "projectType": "B" }
 ```
 
-`projectType` is stored in `relay_projects.project_type`: `SAP+WEB` (default) or `WEB`. Database schema
+`projectType` is stored in `relay_projects.project_type`: `B` (default) or `C`. `sapSystem` is required for `B` and optional for `C`. Database schema
 changes are managed outside this repository.
 
 User body (stored in `relay_users`; no password or role is stored there):
 
 ```json
-{ "fullName": "Asha Rao", "email": "asha.rao@example.com", "username": "asha.rao", "isActive": true }
+{ "fullName": "Asha Rao", "email": "asha.rao@example.com", "username": "asha.rao", "isActive": true,
+  "allProjects": false, "projectIds": [4, 5] }
+```
+
+Project access: with `allProjects` true (default) the user sees every active project; otherwise only
+those in `projectIds`, stored in `relay_user_projects`. Administrators always see all projects.
+`GET /api/projects` applies this on the server. Required schema:
+
+```sql
+ALTER TABLE relay_users ADD COLUMN all_projects TINYINT(1) NOT NULL DEFAULT 1;
+CREATE TABLE relay_user_projects (
+  user_id BIGINT NOT NULL,
+  project_id BIGINT NOT NULL,
+  PRIMARY KEY (user_id, project_id)
+);
 ```
 
 ### Sign-in

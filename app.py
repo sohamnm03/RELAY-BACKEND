@@ -16,8 +16,10 @@ load_dotenv()
 
 DATABASE_ROUTE_ID_RE = re.compile(r"^db([0-9]{1,14})$")
 # Keys stored in relay_projects.project_type. Add a new type here and in the web page's dropdown.
-PROJECT_TYPES = ("SAP+WEB", "WEB")
-DEFAULT_PROJECT_TYPE = "SAP+WEB"
+PROJECT_TYPES = ("B", "C")
+DEFAULT_PROJECT_TYPE = "B"
+# Values stored under the former names.
+LEGACY_PROJECT_TYPES = {"SAP+WEB": "B", "SAP": "B", "WEB": "C"}
 HOST_RE = re.compile(r"^[A-Za-z0-9.*\-:\[\]]+$")
 
 
@@ -90,6 +92,11 @@ def database_id_from_payload(payload: dict) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def read_project_type(stored: object) -> str:
+    value = LEGACY_PROJECT_TYPES.get(stored, stored)
+    return value if value in PROJECT_TYPES else DEFAULT_PROJECT_TYPE
+
+
 def normalize_project_type(value: object) -> str | None:
     """Return the stored key, or None when the field was not sent."""
     if value is None:
@@ -111,13 +118,20 @@ def normalize_project(payload: object) -> dict:
     is_active = payload.get("isActive", payload.get("enabled", True))
     if not isinstance(is_active, bool):
         raise ValidationError("isActive must be a boolean.")
+    project_type = normalize_project_type(payload.get("projectType"))
+    sap_system = payload.get("sapSystem", payload.get("target"))
+    # C projects have no SAP system; one that is sent is still validated and kept.
+    if project_type == "C" and not str(sap_system or "").strip():
+        sap_system = ""
+    else:
+        sap_system = normalize_sap_system(sap_system)
     return {
         "databaseId": database_id_from_payload(payload),
         "projectName": project_name,
         "applicationUrl": normalize_application_url(payload.get("applicationUrl", payload.get("source"))),
-        "sapSystem": normalize_sap_system(payload.get("sapSystem", payload.get("target"))),
+        "sapSystem": sap_system,
         "isActive": is_active,
-        "projectType": normalize_project_type(payload.get("projectType")),
+        "projectType": project_type,
     }
 
 
@@ -126,10 +140,10 @@ def row_to_project(row: dict) -> dict:
         "id": int(row["id"]),
         "projectName": row["project_name"],
         "applicationUrl": row["application_url"],
-        "sapSystem": row["sap_system"],
+        "sapSystem": row["sap_system"] or "",
         "isActive": bool(row["isActive"]),
-        # Empty or retired values (the former "SAP") read as the default so the row stays editable.
-        "projectType": row.get("project_type") if row.get("project_type") in PROJECT_TYPES else DEFAULT_PROJECT_TYPE,
+        # Former names read as their replacement; empty or unknown values read as the default.
+        "projectType": read_project_type(row.get("project_type")),
     }
 
 
@@ -295,13 +309,17 @@ def create_app(test_config: dict | None = None) -> Flask:
     # -------------------------------------------------------------- projects
     @app.get("/api/projects")
     def list_projects():
-        error = authenticate()[1]
+        user, error = authenticate()
         if error:
             return error
         try:
             projects = app.config["PROJECT_FETCHER"]()
         except (mysql.connector.Error, KeyError, ValueError):
             return unavailable("fetch relay projects")
+        if not user.get("isAdmin"):
+            # Users only receive active projects they have been given access to.
+            allowed = None if user.get("all_projects", True) else set(user.get("project_ids") or [])
+            projects = [p for p in projects if p["isActive"] and (allowed is None or p["id"] in allowed)]
         return jsonify({"success": True, "projects": projects})
 
     @app.post("/api/projects")

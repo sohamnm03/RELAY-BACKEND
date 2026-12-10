@@ -67,6 +67,16 @@ def normalize_user(payload: object, *, creating: bool) -> dict:
         if not isinstance(is_active, bool):
             raise UserValidationError("isActive must be a boolean.")
         user["isActive"] = is_active
+    if creating or "allProjects" in payload:
+        all_projects = payload.get("allProjects", True)
+        if not isinstance(all_projects, bool):
+            raise UserValidationError("allProjects must be a boolean.")
+        user["all_projects"] = all_projects
+    if creating or "projectIds" in payload:
+        ids = payload.get("projectIds", [])
+        if not isinstance(ids, list) or any(type(i) is not int or i < 1 for i in ids):
+            raise UserValidationError("projectIds must be a list of project ids.")
+        user["project_ids"] = sorted(set(ids))
     return user
 
 
@@ -80,6 +90,8 @@ def public_user(user: dict) -> dict:
         "isActive": bool(user["isActive"]),
         "isAdmin": bool(user.get("isAdmin")),
         "role": "admin" if user.get("isAdmin") else "user",
+        "allProjects": bool(user.get("all_projects", True)),
+        "projectIds": list(user.get("project_ids") or []),
         "createdAt": created.isoformat() if hasattr(created, "isoformat") else created,
     }
 
@@ -155,7 +167,7 @@ def diagnose_google_credential(credential: str, expected_audience: str) -> str:
 
 # -------------------------------------------------------------------- stores
 
-COLUMNS = "id, email, username, created_at, isActive, isAdmin, full_name"
+COLUMNS = "id, email, username, created_at, isActive, isAdmin, full_name, all_projects"
 
 
 class MySQLUserStore:
@@ -186,35 +198,64 @@ class MySQLUserStore:
         what = "email" if "email" in text else "username"
         return DuplicateUser(f"That {what} is already in use.")
 
+    # Which projects a user may see: every project when all_projects is set, otherwise the rows
+    # in relay_user_projects.
+    @staticmethod
+    def _with_projects(c, row: dict | None) -> dict | None:
+        if row:
+            c.execute("SELECT project_id FROM relay_user_projects WHERE user_id=%s ORDER BY project_id", (row["id"],))
+            row["project_ids"] = [int(r["project_id"]) for r in c.fetchall()]
+        return row
+
+    @staticmethod
+    def _set_projects(c, user_id: int, project_ids: list[int]) -> None:
+        c.execute("DELETE FROM relay_user_projects WHERE user_id=%s", (user_id,))
+        for project_id in project_ids:
+            # Selecting from relay_projects skips ids that do not exist.
+            c.execute(
+                "INSERT INTO relay_user_projects (user_id, project_id) SELECT %s, id FROM relay_projects WHERE id=%s",
+                (user_id, project_id),
+            )
+
     def get_by_email(self, email: str) -> dict | None:
         def work(c):
             c.execute(f"SELECT {COLUMNS} FROM relay_users WHERE email=%s", (email,))
-            return c.fetchone()
+            return self._with_projects(c, c.fetchone())
         return self._run(work)
 
     def list_users(self) -> list[dict]:
         def work(c):
             c.execute(f"SELECT {COLUMNS} FROM relay_users ORDER BY full_name, id")
-            return c.fetchall()
+            rows = c.fetchall()
+            c.execute("SELECT user_id, project_id FROM relay_user_projects ORDER BY project_id")
+            links: dict[int, list[int]] = {}
+            for link in c.fetchall():
+                links.setdefault(int(link["user_id"]), []).append(int(link["project_id"]))
+            for row in rows:
+                row["project_ids"] = links.get(int(row["id"]), [])
+            return rows
         return self._run(work)
 
     def create(self, fields: dict) -> dict:
         def work(c):
             try:
                 c.execute(
-                    "INSERT INTO relay_users (full_name, email, username, isActive) VALUES (%s,%s,%s,%s)",
-                    (fields["full_name"], fields["email"], fields["username"], int(fields["isActive"])),
+                    "INSERT INTO relay_users (full_name, email, username, isActive, all_projects) VALUES (%s,%s,%s,%s,%s)",
+                    (fields["full_name"], fields["email"], fields["username"], int(fields["isActive"]),
+                     int(fields.get("all_projects", True))),
                 )
             except mysql.connector.IntegrityError as exc:
                 if exc.errno == 1062:
                     raise self._duplicate(exc) from exc
                 raise
-            c.execute(f"SELECT {COLUMNS} FROM relay_users WHERE id=%s", (c.lastrowid,))
-            return c.fetchone()
+            user_id = c.lastrowid
+            self._set_projects(c, user_id, fields.get("project_ids", []))
+            c.execute(f"SELECT {COLUMNS} FROM relay_users WHERE id=%s", (user_id,))
+            return self._with_projects(c, c.fetchone())
         return self._run(work)
 
     def update(self, user_id: int, fields: dict) -> dict:
-        allowed = ("full_name", "email", "username", "isActive")
+        allowed = ("full_name", "email", "username", "isActive", "all_projects")
         items = [(k, int(v) if isinstance(v, bool) else v) for k, v in fields.items() if k in allowed]
 
         def work(c):
@@ -232,7 +273,9 @@ class MySQLUserStore:
             row = c.fetchone()
             if not row:
                 raise UserNotFound(f"User {user_id} was not found.")
-            return row
+            if "project_ids" in fields:
+                self._set_projects(c, user_id, fields["project_ids"])
+            return self._with_projects(c, row)
         return self._run(work)
 
     def delete(self, user_id: int) -> None:
@@ -240,6 +283,7 @@ class MySQLUserStore:
             c.execute("DELETE FROM relay_users WHERE id=%s", (user_id,))
             if c.rowcount == 0:
                 raise UserNotFound(f"User {user_id} was not found.")
+            c.execute("DELETE FROM relay_user_projects WHERE user_id=%s", (user_id,))
         self._run(work)
 
 
@@ -267,7 +311,7 @@ class MemoryUserStore:
 
     def create(self, fields):
         self._clash(fields)
-        row = {"isAdmin": False, **fields, "id": self._next, "created_at": None}
+        row = {"isAdmin": False, "all_projects": True, "project_ids": [], **fields, "id": self._next, "created_at": None}
         self._rows[self._next] = row
         self._next += 1
         return dict(row)
