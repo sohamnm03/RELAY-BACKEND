@@ -1,0 +1,64 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  APP_NAME: relay-backend
+  HEALTH_URL: https://relay-backend-a4geepdfe0h6crb3.centralindia-01.azurewebsites.net/api/health
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build deployment zip
+        run: python build_zip.py
+
+      # Tests the zip itself, so a file missing from build_zip.py fails here.
+      # Imports app, not function_app: function_app swallows import errors.
+      - name: Smoke test the zip
+        run: |
+          unzip -q relay-backend-deploy.zip -d "$RUNNER_TEMP/pkg"
+          cd "$RUNNER_TEMP/pkg"
+          PYTHONPATH=.python_packages/lib/site-packages python -c "
+          from app import app
+          assert app.test_client().get('/api/health').status_code == 200
+          import function_app
+          "
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: relay-backend-deploy.zip
+
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    concurrency: production
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+
+      - uses: Azure/functions-action@v1
+        with:
+          app-name: ${{ env.APP_NAME }}
+          package: relay-backend-deploy.zip
+          publish-profile: ${{ secrets.AZURE_FUNCTIONAPP_PUBLISH_PROFILE }}
+
+      - name: Health check
+        run: curl --fail --silent --show-error --retry 10 --retry-delay 15 --retry-all-errors "$HEALTH_URL"
